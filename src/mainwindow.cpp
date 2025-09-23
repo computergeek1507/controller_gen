@@ -79,6 +79,16 @@ MainWindow::MainWindow(QWidget *parent) :
 		setWindowTitle(m_title + " - " + m_fseqFolder);
         searchForFSEQs();
     }
+
+    auto subFolder = m_settings->value("SubFolder").toString();
+    if (!subFolder.isEmpty())
+    {
+		m_ui->lineEditSubFolder->setText(subFolder);
+    }
+
+    m_ui->tableWidgetFSEQs->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(m_ui->tableWidgetFSEQs, &QWidget::customContextMenuRequested, this, &MainWindow::displayContextMenu);
+
     m_updater = std::make_unique<AutoUpdater>(this);
     connect(m_updater.get(), &AutoUpdater::updateError, this, [](int code, const QString& message) {
         QMessageBox::warning(nullptr, "Update Check Failed", QString("Update check failed: %1 - %2").arg(code).arg(message));
@@ -214,12 +224,23 @@ void MainWindow::on_pushButtonExport_clicked()
         QMessageBox::warning(this, "No FSEQ Files", "No FSEQ files found to export.");
         return;
     }
-    QString const sdcardPath = m_ui->comboBoxSDCard->currentData().toString();
+    QString sdcardPath = m_ui->comboBoxSDCard->currentData().toString();
     if (sdcardPath.isEmpty()) {
         m_logger->warn("The selected SD Card path is invalid: {}", sdcardPath.toStdString());
         QMessageBox::warning(this, "Invalid SD Card Path", "The selected SD Card path is invalid.");
         return;
     }
+    m_settings->setValue("LastSD", sdcardPath);
+    QString subfolder = m_ui->lineEditSubFolder->text();
+    if (!subfolder.isEmpty())
+    {
+        QDir().mkpath(sdcardPath + QDir::separator() + subfolder);
+        sdcardPath += subfolder + QDir::separator();
+        m_settings->setValue("SubFolder", subfolder);
+    }
+    saveFSEQCheck();
+    //m_settings->sync();
+
     int const startChannel = m_ui->spinBoxStartChannel->value();
     int const endChannel = m_ui->spinBoxEndChannel->value();
     auto const compression_level = m_ui->spinBoxCompressionLevel->value();
@@ -293,6 +314,17 @@ void MainWindow::on_pushButtonExportAll_clicked()
         QMessageBox::warning(this, "Invalid SD Card Path", "The selected SD Card path is invalid.");
         return;
     }
+    m_settings->setValue("LastSD", sdcardPath);
+    QString subfolder = m_ui->lineEditSubFolder->text();
+    if (!subfolder.isEmpty())
+    {
+        QDir().mkpath(sdcardPath + QDir::separator() + subfolder);
+		sdcardPath += subfolder + QDir::separator();
+        m_settings->setValue("SubFolder", subfolder);
+    }
+    saveFSEQCheck();
+    //m_settings->sync();
+
     auto const compression_level = m_ui->spinBoxCompressionLevel->value();
     auto const sparse = m_ui->checkBoxSparse->isChecked();
     int major_ver{ 2 };
@@ -315,10 +347,18 @@ void MainWindow::on_pushButtonExportAll_clicked()
     } else if (m_ui->comboBoxCompression->currentIndex() == 1) {
         compressionType = V2FSEQFile::CompressionType::zlib;
     }
+    auto skip_active = m_settings->value("SkipActive", true).toBool();
     QProgressDialog progress("Exporting FSEQ Files...", "Abort", 0, m_ui->tableWidgetFSEQs->rowCount() * m_controllers.size(), this);
     bool working{ true };
     for(int c = 0; c < m_controllers.size(); ++c) {
         auto const& controller = m_controllers[c];
+
+        if(skip_active && controller.state == ACTIVESTATE::ACTIVE)
+        {
+            m_logger->info("Skipping Inactive Controller: {}", controller.name);
+            continue;
+		}
+
         std::vector<std::pair<uint32_t, uint32_t>> ranges;
         if (sparse) {
             ranges.push_back(std::pair<uint32_t, uint32_t>(controller.start_channel, controller.channels));
@@ -384,6 +424,8 @@ void MainWindow::on_checkBoxSparse_stateChanged(int)
 
 void MainWindow::refreshList(QFileInfoList const& files)
 {
+    auto UnCheckedFSEQs = m_settings->value("UnCheckedFSEQs").toStringList();
+
     auto SetItem = [&](int row, FSEQColumn col, QString const& text)
         {
             m_ui->tableWidgetFSEQs->setItem(row, std::to_underlying(col), new QTableWidgetItem());
@@ -400,13 +442,36 @@ void MainWindow::refreshList(QFileInfoList const& files)
         QTableWidgetItem* checkBoxItem = new QTableWidgetItem();
         checkBoxItem->setFlags(checkBoxItem->flags() | Qt::ItemIsUserCheckable);
         checkBoxItem->setCheckState(Qt::Checked);
+        if (UnCheckedFSEQs.contains(fileInfo.fileName()))
+        {
+            checkBoxItem->setCheckState(Qt::Unchecked);
+        }
         m_ui->tableWidgetFSEQs->setItem(row, std::to_underlying(FSEQColumn::Enabled), checkBoxItem);
         SetItem(row, FSEQColumn::FileName, fileInfo.fileName());
+        m_ui->tableWidgetFSEQs->item(row, std::to_underlying(FSEQColumn::FileName))->setToolTip(fileInfo.absoluteFilePath());
         SetItem(row, FSEQColumn::DataModified, fileInfo.lastModified().toString(Qt::ISODate));
         row++;
     }
     m_ui->tableWidgetFSEQs->resizeColumnsToContents();
     m_ui->tableWidgetFSEQs->horizontalHeader()->setStretchLastSection(true);
+}
+
+void MainWindow::saveFSEQCheck()
+{
+    QStringList unchecked;
+    for (int row = 0; row < m_ui->tableWidgetFSEQs->rowCount(); ++row) {
+        QTableWidgetItem* checkBoxItem = m_ui->tableWidgetFSEQs->item(row, std::to_underlying(FSEQColumn::Enabled));
+        
+        if (checkBoxItem && checkBoxItem->checkState() == Qt::Unchecked) {
+
+            QTableWidgetItem* fileItem = m_ui->tableWidgetFSEQs->item(row, std::to_underlying(FSEQColumn::FileName));
+            if (fileItem) {
+                unchecked.append(fileItem->text());
+            }
+        }
+    }
+    m_settings->setValue("UnCheckedFSEQs", unchecked);
+    m_settings->sync();
 }
 
 void MainWindow::loadControllerFile(const QString& filename)
@@ -426,6 +491,7 @@ void MainWindow::loadControllerFile(const QString& filename)
     for (pugi::xml_node controller = networks.child("Controller"); controller; controller = controller.next_sibling("Controller")) {
         auto name = controller.attribute("Name").value();
         auto ip = controller.attribute("IP").value();
+        auto active_state = controller.attribute("ActiveState").value();
 
         int totalChannels = {0};
         for (pugi::xml_node network = controller.child("network"); network; network = network.next_sibling("network")) {
@@ -433,9 +499,9 @@ void MainWindow::loadControllerFile(const QString& filename)
             totalChannels += size;
         }
         if(totalChannels != 0) {
-            m_logger->debug("Found Controller: {} at {} with {} channels starting at {}", name, ip, totalChannels, startChannel);
-            m_controllers.emplace_back(name, ip, startChannel, totalChannels);
-            m_ui->comboBoxController->addItem(QString("%1 (%2)").arg(name).arg(ip));
+            m_logger->debug("Found Controller: {} at {} {} with {} channels starting at {} ", name, ip, active_state, totalChannels, startChannel );
+            m_controllers.emplace_back(name, ip, startChannel, totalChannels, Controller::EncodeActiveState(active_state));
+            m_ui->comboBoxController->addItem(QString("%1 (%2) (%3)").arg(name).arg(ip).arg(active_state));
         } else {
             m_logger->warn("Found Controller: {} at {} with 0 channels, skipping", name, ip);
         }
@@ -475,10 +541,54 @@ void MainWindow::searchForUSBs()
             qDebug() << "  File System Type:" << storage.fileSystemType();
         }
     }
+
+	auto lastSD = m_settings->value("LastSD").toString();
+    if (!lastSD.isEmpty()) {
+        int idx = m_ui->comboBoxSDCard->findData(lastSD);
+        if (idx >= 0) {
+            m_ui->comboBoxSDCard->setCurrentIndex(idx);
+        }
+	}
 }
 
-bool MainWindow::exportFSEQFile(std::string const& in_path, std::string const& out_path,int major_ver, int minor_ver, V2FSEQFile::CompressionType compressionType, std::vector<std::pair<uint32_t, uint32_t>> ranges, bool sparse, int compressionLevel)
+void MainWindow::displayContextMenu(QPoint const& point)
 {
+	QTableWidget* tree = m_ui->tableWidgetFSEQs;
+
+	QTableWidgetItem* itemClicked = tree->itemAt(point);
+
+	if (nullptr == itemClicked)
+	{
+		return;
+	}
+	QMenu menu(this);
+
+	menu.addAction("Select All",
+		[&]() {
+            for (int row = 0; row < m_ui->tableWidgetFSEQs->rowCount(); ++row) {
+                QTableWidgetItem* checkBoxItem = m_ui->tableWidgetFSEQs->item(row, std::to_underlying(FSEQColumn::Enabled));
+				checkBoxItem->setCheckState(Qt::Checked);
+            }
+		});
+
+    menu.addAction("Select None",
+        [&]() {
+            for (int row = 0; row < m_ui->tableWidgetFSEQs->rowCount(); ++row) {
+                QTableWidgetItem* checkBoxItem = m_ui->tableWidgetFSEQs->item(row, std::to_underlying(FSEQColumn::Enabled));
+                checkBoxItem->setCheckState(Qt::Unchecked);
+            }
+        });
+
+	QAction* selectedMenuItem = menu.exec(tree->mapToGlobal(point));
+	if (nullptr == selectedMenuItem)
+	{
+		return;
+	}
+}
+
+bool MainWindow::exportFSEQFile(std::string const& in_path, std::string const& out_path,
+    int major_ver, int minor_ver, V2FSEQFile::CompressionType compressionType,
+    std::vector<std::pair<uint32_t, uint32_t>> ranges, bool sparse, int compressionLevel ) {
     std::unique_ptr<FSEQFile> src(FSEQFile::openFSEQFile(in_path));
     if (nullptr == src) {
         spdlog::critical("Error opening input file: {}", in_path);
@@ -495,6 +605,8 @@ bool MainWindow::exportFSEQFile(std::string const& in_path, std::string const& o
         ranges.push_back(std::pair<uint32_t, uint32_t>(0, ogNum_Channels));
         channelCount = ogNum_Channels;
     }
+    channelCount = std::min(channelCount, ogNum_Channels);
+    
     std::unique_ptr<FSEQFile> dest(FSEQFile::createFSEQFile(out_path,
         major_ver,
         compressionType,
@@ -520,10 +632,36 @@ bool MainWindow::exportFSEQFile(std::string const& in_path, std::string const& o
         FSEQFile::FrameData* fdata = src->getFrame(x);
         fdata->readFrame(data, 8024 * 1024);
         delete fdata;
-
+    
         dest->addFrame(x, data);
     }
     free(data);
     dest->finalize();
+
+    //uint8_t* WriteBuf = new uint8_t[channelCount];
+    //// read buff
+    //uint8_t* tmpBuf = new uint8_t[ogNum_Channels];
+    //
+    //uint32_t frame{ 0 };
+    //
+    //while (frame < ogNumber_of_Frames) {
+    //    FSEQFile::FrameData* data = src->getFrame(frame);
+    //    data->readFrame(tmpBuf, ogNum_Channels); // we have a read frame
+    //    uint8_t* destBuf = WriteBuf;
+    //    // Loop through ranges
+    //    for (auto const& [start, count] : ranges) {
+    //
+    //        uint8_t* tempSrc = tmpBuf + start;
+    //        memmove(destBuf, tempSrc, count);
+    //        destBuf += count;
+    //    }
+    //    dest->addFrame(frame, WriteBuf);
+    //
+    //    delete data;
+    //    frame++;
+    //}
+    //delete[] tmpBuf;
+    //delete[] WriteBuf;
+
     return true;
 }

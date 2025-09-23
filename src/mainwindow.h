@@ -31,7 +31,7 @@ public:
 
 private slots:
     void on_actionSet_Folder_triggered();
-    void on_actionOpen_xLights_Controller_File_triggered();    
+    void on_actionOpen_xLights_Controller_File_triggered();
     void on_actionView_FSEQ_Header_triggered();
     void on_actionExit_triggered();
     void on_actionOpen_Log_triggered();
@@ -43,6 +43,9 @@ private slots:
     void on_pushButtonRefresh_clicked();
     void on_comboBoxController_currentIndexChanged(int);
     void on_checkBoxSparse_stateChanged(int);
+
+    void displayContextMenu(QPoint const&);
+
 private:
     Ui::MainWindow* m_ui;
     QNetworkAccessManager* m_manager;
@@ -58,10 +61,10 @@ private:
     std::vector<Controller> m_controllers;
 
     bool exportFSEQFile(std::string const& in_path, std::string const& out_path, 
-        int major_ver, int minor_ver, V2FSEQFile::CompressionType, 
+        int major_ver, int minor_ver, V2FSEQFile::CompressionType compressionType,
         std::vector<std::pair<uint32_t, uint32_t>> ranges, bool sparse, int compressionLevel = -99);
 
-
+    void saveFSEQCheck();
     void loadControllerFile(const QString& filename);
     void refreshList(QFileInfoList const& files);
     void searchForFSEQs();
