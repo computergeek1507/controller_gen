@@ -106,8 +106,9 @@ MainWindow::MainWindow(QWidget *parent) :
             }
         }
        });
-
+#if defined _WIN32
 	m_updater->checkForUpdates(false);
+#endif
 }
 
 MainWindow::~MainWindow()
@@ -627,41 +628,34 @@ bool MainWindow::exportFSEQFile(std::string const& in_path, std::string const& o
     dest->setChannelCount(channelCount);
     dest->writeHeader();
 
-    uint8_t* data = (uint8_t*)malloc(8024 * 1024);
-    for (int x = 0; x < src->getNumFrames(); x++) {
-        FSEQFile::FrameData* fdata = src->getFrame(x);
-        fdata->readFrame(data, 8024 * 1024);
-        delete fdata;
+    uint8_t* WriteBuf = new uint8_t[channelCount];
+    // read buff
+    uint8_t* tmpBuf = new uint8_t[ogNum_Channels];
     
-        dest->addFrame(x, data);
-    }
-    free(data);
-    dest->finalize();
+    uint32_t frame{ 0 };
+    
+    while (frame < ogNumber_of_Frames) {
+        FSEQFile::FrameData* data = src->getFrame(frame);
+        data->readFrame(tmpBuf, ogNum_Channels); // we have a read frame
+        uint8_t* destBuf = WriteBuf;
+        // Loop through ranges
+        for (auto [start, count] : ranges) {
 
-    //uint8_t* WriteBuf = new uint8_t[channelCount];
-    //// read buff
-    //uint8_t* tmpBuf = new uint8_t[ogNum_Channels];
-    //
-    //uint32_t frame{ 0 };
-    //
-    //while (frame < ogNumber_of_Frames) {
-    //    FSEQFile::FrameData* data = src->getFrame(frame);
-    //    data->readFrame(tmpBuf, ogNum_Channels); // we have a read frame
-    //    uint8_t* destBuf = WriteBuf;
-    //    // Loop through ranges
-    //    for (auto const& [start, count] : ranges) {
-    //
-    //        uint8_t* tempSrc = tmpBuf + start;
-    //        memmove(destBuf, tempSrc, count);
-    //        destBuf += count;
-    //    }
-    //    dest->addFrame(frame, WriteBuf);
-    //
-    //    delete data;
-    //    frame++;
-    //}
-    //delete[] tmpBuf;
-    //delete[] WriteBuf;
+            if ((start + count) > ogNum_Channels) {
+                count = ogNum_Channels - start;
+            }
+    
+            uint8_t* tempSrc = tmpBuf + start;
+            memmove(destBuf, tempSrc, count);
+            destBuf += count;
+        }
+        dest->addFrame(frame, WriteBuf);
+    
+        delete data;
+        frame++;
+    }
+    delete[] tmpBuf;
+    delete[] WriteBuf;
 
     return true;
 }
