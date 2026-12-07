@@ -25,6 +25,8 @@
 
 #include "pugixml.hpp"
 
+#include <algorithm>
+#include <cstring>
 #include <iostream>
 #include <memory>
 #include <filesystem>
@@ -248,7 +250,7 @@ void MainWindow::on_pushButtonExport_clicked()
     bool const sparse = m_ui->checkBoxSparse->isChecked();
     std::vector<std::pair<uint32_t, uint32_t>> ranges;
     if (sparse) {
-        ranges.push_back(std::pair<uint32_t, uint32_t>(startChannel, endChannel));
+        ranges.push_back(std::pair<uint32_t, uint32_t>(startChannel - 1, endChannel)); // start channel is 1-based
     }
     int major_ver { 2 };
     int minor_ver { 2 };
@@ -354,7 +356,7 @@ void MainWindow::on_pushButtonExportAll_clicked()
     for(int c = 0; c < m_controllers.size(); ++c) {
         auto const& controller = m_controllers[c];
 
-        if(skip_active && controller.state == ACTIVESTATE::ACTIVE)
+        if(skip_active && controller.state == ACTIVESTATE::INACTIVE)
         {
             m_logger->info("Skipping Inactive Controller: {}", controller.name);
             continue;
@@ -362,7 +364,7 @@ void MainWindow::on_pushButtonExportAll_clicked()
 
         std::vector<std::pair<uint32_t, uint32_t>> ranges;
         if (sparse) {
-            ranges.push_back(std::pair<uint32_t, uint32_t>(controller.start_channel, controller.channels));
+            ranges.push_back(std::pair<uint32_t, uint32_t>(controller.start_channel - 1, controller.channels)); // start_channel is 1-based
         }
         for (int row = 0; row < m_ui->tableWidgetFSEQs->rowCount(); ++row) {
             QTableWidgetItem* checkBoxItem = m_ui->tableWidgetFSEQs->item(row, std::to_underlying(FSEQColumn::Enabled));
@@ -595,19 +597,28 @@ bool MainWindow::exportFSEQFile(std::string const& in_path, std::string const& o
         spdlog::critical("Error opening input file: {}", in_path);
         return false;
     }
+    uint32_t const ogNumber_of_Frames = src->getNumFrames();
+    uint32_t const ogNum_Channels = src->getChannelCount();
+
+    // ranges are 0-based {start, count}; clamp them to the source channel count
+    std::vector<std::pair<uint32_t, uint32_t>> clamped;
+    for (auto [start, count] : ranges) {
+        if (start >= ogNum_Channels || count == 0) {
+            spdlog::warn("Range start {} count {} is outside the {} channels in {}", start, count, ogNum_Channels, in_path);
+            continue;
+        }
+        count = std::min(count, ogNum_Channels - start);
+        clamped.emplace_back(start, count);
+    }
+    ranges = std::move(clamped);
+    if (ranges.empty()) {
+        ranges.emplace_back(0, ogNum_Channels);
+    }
     uint32_t channelCount{ 0 };
     for (auto const& [start, count] : ranges) {
         channelCount += count;
     }
-    uint32_t const ogNumber_of_Frames = src->getNumFrames();
-    uint32_t const ogNum_Channels = src->getChannelCount();
-    int const ogFrame_Rate = src->getStepTime();
-    if (ranges.empty()) {
-        ranges.push_back(std::pair<uint32_t, uint32_t>(0, ogNum_Channels));
-        channelCount = ogNum_Channels;
-    }
-    channelCount = std::min(channelCount, ogNum_Channels);
-    
+
     std::unique_ptr<FSEQFile> dest(FSEQFile::createFSEQFile(out_path,
         major_ver,
         compressionType,
@@ -618,44 +629,43 @@ bool MainWindow::exportFSEQFile(std::string const& in_path, std::string const& o
     }
     dest->enableMinorVersionFeatures(minor_ver);
 
-    if (major_ver == 2 && sparse) {
+    // V2 sparse files keep the absolute channel numbers in the header and the
+    // writer pulls each range out of a full-size frame buffer itself.
+    bool const v2Sparse = (major_ver == 2 && sparse);
+
+    src->prepareRead(ranges);
+    dest->initializeFromFSEQ(*src);
+    if (v2Sparse) {
         V2FSEQFile* f = (V2FSEQFile*)dest.get();
         f->m_sparseRanges = ranges;
+        // leave the channel count at the full size so writeHeader() does not
+        // throw away ranges that start past channelCount
+    } else {
+        dest->setChannelCount(channelCount);
     }
-    src->prepareRead(ranges);
-
-    dest->initializeFromFSEQ(*src);
-    dest->setChannelCount(channelCount);
     dest->writeHeader();
 
-    uint8_t* WriteBuf = new uint8_t[channelCount];
-    // read buff
-    uint8_t* tmpBuf = new uint8_t[ogNum_Channels];
-    
-    uint32_t frame{ 0 };
-    
-    while (frame < ogNumber_of_Frames) {
-        FSEQFile::FrameData* data = src->getFrame(frame);
-        data->readFrame(tmpBuf, ogNum_Channels); // we have a read frame
-        uint8_t* destBuf = WriteBuf;
-        // Loop through ranges
-        for (auto [start, count] : ranges) {
+    std::vector<uint8_t> readBuf(ogNum_Channels, 0);
+    std::vector<uint8_t> packedBuf(channelCount, 0);
 
-            if ((start + count) > ogNum_Channels) {
-                count = ogNum_Channels - start;
-            }
-    
-            uint8_t* tempSrc = tmpBuf + start;
-            memmove(destBuf, tempSrc, count);
-            destBuf += count;
+    for (uint32_t frame = 0; frame < ogNumber_of_Frames; ++frame) {
+        std::unique_ptr<FSEQFile::FrameData> data(src->getFrame(frame));
+        if (!data) {
+            spdlog::error("Failed to read frame {} of {}", frame, in_path);
+            return false;
         }
-        dest->addFrame(frame, WriteBuf);
-    
-        delete data;
-        frame++;
+        data->readFrame(readBuf.data(), ogNum_Channels);
+        if (v2Sparse) {
+            dest->addFrame(frame, readBuf.data());
+        } else {
+            uint8_t* destBuf = packedBuf.data();
+            for (auto const& [start, count] : ranges) {
+                memcpy(destBuf, readBuf.data() + start, count);
+                destBuf += count;
+            }
+            dest->addFrame(frame, packedBuf.data());
+        }
     }
-    delete[] tmpBuf;
-    delete[] WriteBuf;
-
+    dest->finalize();
     return true;
 }
