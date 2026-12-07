@@ -633,6 +633,8 @@ bool MainWindow::exportFSEQFile(std::string const& in_path, std::string const& o
     // writer pulls each range out of a full-size frame buffer itself.
     bool const v2Sparse = (major_ver == 2 && sparse);
 
+    // every frame is read in order, so let the reader decompress blocks ahead in parallel
+    src->setReadPattern(FSEQFile::ReadPattern::Bulk);
     src->prepareRead(ranges);
     dest->initializeFromFSEQ(*src);
     if (v2Sparse) {
